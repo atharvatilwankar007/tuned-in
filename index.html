@@ -112,7 +112,7 @@ svg.dial.drag{cursor:grab}
 <body>
 <div id="app"></div>
 <div id="toast" hidden></div>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 /* ---------------- Spectrum deck (all written for this game) ---------------- */
 const DECK_TEXT = `Cold|Hot
@@ -588,19 +588,19 @@ function deepMerge(a,b){const o={...a};for(const k in b){const v=b[k];if(v&&type
 function push(patch){
   if(app.mode==='local'){app.s=deepMerge(app.s,patch);ls.set('ti_local_game',app.s);render();return}
   app.s=deepMerge(app.s,patch);render(); // optimistic
-  if(net.isHost)broadcast();
-  else if(net.hostConn&&net.hostConn.open){try{net.hostConn.send({t:'patch',patch})}catch{toast('Couldn’t send that move. Check your connection.')}}
-  else toast('Not connected to the host right now.');
+  if(net.isHost)publishState();
+  else if(net.client&&net.client.connected)pub('up',{from:app.myId,t:'patch',patch},{qos:1});
+  else toast('Not connected right now. Reconnecting…');
 }
-// needle: coalesce drag updates to ~20 per second
+// needle: coalesce drag updates to ~16 per second
 let needleTimer=null,needlePending=null;
 function sendNeedle(v){
   if(app.mode==='local'){app.s.needle=v;return}
   needlePending=v; if(needleTimer)return;
   needleTimer=setTimeout(()=>{needleTimer=null;const n=needlePending;needlePending=null;if(n==null)return;
-    if(net.isHost){app.s.needle=n;net.conns.forEach(c=>{if(c.open)try{c.send({t:'needle',v:n})}catch{}});saveHost()}
-    else if(net.hostConn&&net.hostConn.open){try{net.hostConn.send({t:'needle',v:n})}catch{}}
-  },50);
+    if(net.isHost)app.s.needle=n;
+    pub('needle',{from:app.myId,v:n});
+  },60);
 }
 
 /* ---------------- roles ---------------- */
@@ -676,7 +676,7 @@ function render(){
 }
 
 function header(){
-  const pill=app.mode==='online'?`<span id="netpill" class="net${net.status==='ok'?'':' down'}"><i></i>${netLabel()}</span>`:'';
+  const pill=app.mode==='online'?`<span id="netpill" class="net${net.status==='ok'?'':' down'}"><i></i>${netLabel()}</span>${net.status==='nohost'&&!net.isHost&&app.s?'<button class="small warm" data-act="takeover">Take over</button>':''}`:'';
   return `<div class="top"><div class="logo">TUNED<span>·</span>IN</div><div class="row">${pill}${app.screen!=='home'?`<button class="small ghost" data-act="leave">Leave</button>`:''}</div></div>`;
 }
 
@@ -833,7 +833,7 @@ function lobbyView(){
     <div class="eyebrow">Room code</div>
     <div class="code big-code">${esc(app.code)}</div>
     <div class="row" style="justify-content:center"><button class="small" data-act="copy">Copy invite link</button></div>
-    <p class="muted" style="font-size:.85rem">${net.isHost?'You’re the host: keep this tab open until the game ends. ':''}Friends open the invite link, or this site with code ${esc(app.code)}.</p>
+    <p class="muted" style="font-size:.85rem">${net.isHost?'You’re the host: keep this tab open. If you drop out, anyone can tap Take over. ':''}Friends open the invite link, or this site with code ${esc(app.code)}.</p>
   </div>
   <div class="card">
     ${r.player?`<div class="row"><input id="lobbyname" class="grow" maxlength="20" value="${esc(s.players[app.myId].name)}" data-keep="no"><button class="small" data-act="rename">Save name</button></div>`
@@ -848,30 +848,42 @@ function lobbyView(){
   </div>`;
 }
 
-/* ---------------- online plumbing (PeerJS: the host's browser keeps the game, others connect to it) ---------------- */
-const PREFIX='tunedin-v1-';
-const net={peer:null,isHost:false,conns:[],hostConn:null,status:'off',retry:0};
+/* ---------------- online plumbing ----------------
+   Everyone connects to a public MQTT relay over a secure WebSocket (works on mobile data and most Wi-Fi).
+   The host's browser decides the game: it applies moves and publishes the full state, which the relay
+   keeps (retained) so late joiners and refreshes get it at once. If the host drops, anyone can take over. */
+const BROKER='wss://broker.emqx.io:8084/mqtt';
+const TOPIC=code=>'tunedin/v2/'+code+'/';
+const net={client:null,isHost:false,status:'off',hostId:null,lastBeat:0,beatT:null,watchT:null,joinT:null};
 function randCode(){const L='ABCDEFGHJKLMNPQRSTUVWXYZ';let c='';for(let i=0;i<4;i++)c+=L[Math.floor(Math.random()*L.length)];return c}
 function setHash(code){try{history.replaceState(null,'','#'+code)}catch{}}
-function setNet(st){if(net.status!==st){net.status=st;const el=$('#netpill');if(el){el.className='net'+(st==='ok'?'':' down');el.lastChild.textContent=netLabel()}}}
-const netLabel=()=>net.status==='ok'?(net.isHost?'Hosting':'Connected'):'Reconnecting…';
-function cleanupPeer(){
-  net.conns.forEach(c=>{try{c.close()}catch{}});net.conns=[];
-  if(net.hostConn){const c=net.hostConn;net.hostConn=null;try{c.close()}catch{}}
-  if(net.peer){try{net.peer.destroy()}catch{}}net.peer=null;net.isHost=false;net.status='off';
+const netLabel=()=>net.status==='ok'?(net.isHost?'Hosting':'Connected'):net.status==='nohost'?'Host offline':'Reconnecting…';
+function setNet(st){
+  if(net.status===st)return;
+  const was=net.status;net.status=st;
+  if((st==='nohost'||was==='nohost')&&!app.dragging){render();return}
+  const el=$('#netpill');if(el){el.className='net'+(st==='ok'?'':' down');el.lastChild.textContent=netLabel()}
 }
-const stripDeck=s=>{const{deck,...rest}=s;return rest};
+function pub(sub,obj,opts={}){
+  const c=net.client;if(!c||!app.code)return;
+  try{c.publish(TOPIC(app.code)+sub,JSON.stringify(obj),{qos:opts.qos||0,retain:!!opts.retain,properties:opts.retain?{messageExpiryInterval:6*3600}:undefined})}catch{}
+}
 function saveHost(){if(net.isHost&&app.code){ls.set('ti_host',{code:app.code,s:app.s,at:Date.now()});try{sessionStorage.setItem('ti_hosting',app.code)}catch{}}}
-function broadcast(){
-  if(!net.isHost)return;
-  const msg={t:'state',s:stripDeck(app.s)};
-  net.conns.forEach(c=>{if(c.open)try{c.send(msg)}catch{}});
-  saveHost();
+function publishState(){if(!net.isHost)return;pub('state',{host:app.myId,s:app.s},{qos:1,retain:true});saveHost()}
+function cleanupNet(){
+  clearInterval(net.beatT);clearInterval(net.watchT);clearTimeout(net.joinT);
+  if(net.client){const c=net.client;net.client=null;try{c.end(true)}catch{}}
+  net.isHost=false;net.status='off';net.hostId=null;net.lastBeat=0;
 }
+function startBeat(){clearInterval(net.beatT);const beat=()=>pub('beat',{host:app.myId});beat();net.beatT=setInterval(beat,4000)}
+let wakeLock=null;
+async function keepAwake(){try{wakeLock=await navigator.wakeLock?.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&net.isHost){keepAwake();startBeat();publishState()}});
+
 // apply a full state from the network without breaking an in-progress drag
 function applyState(next){
   const prev=app.s;
-  const strip=o=>o?JSON.stringify({...o,needle:0,deck:0}):'';
+  const strip=o=>o?JSON.stringify({...o,needle:0}):'';
   if(prev&&strip(prev)===strip(next)){
     if(!app.dragging){app.s.needle=next.needle;setNeedle(next.needle)}
     return;
@@ -883,77 +895,95 @@ function applyState(next){
   if(app.dragging)return;
   render();
 }
-let wakeLock=null;
-async function keepAwake(){try{wakeLock=await navigator.wakeLock?.request('screen')}catch{}}
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&net.isHost)keepAwake()});
 
-function hostRoom(code,state,resuming=false){
-  if(typeof Peer==='undefined'){toast('Couldn’t load the online engine. Check your internet and reload.');return}
-  cleanupPeer();
-  net.isHost=true;app.mode='online';app.code=code;app.s=state;app.screen='game';app.selOpt=null;app.peek=false;
-  setHash(code);render();keepAwake();
-  const peer=new Peer(PREFIX+code);net.peer=peer;
-  peer.on('open',()=>{net.retry=0;setNet('ok');saveHost()});
-  peer.on('connection',c=>{
-    c.on('open',()=>{net.conns.push(c);try{c.send({t:'full',s:app.s})}catch{}});
-    c.on('data',m=>onHostMsg(c,m));
-    c.on('close',()=>{net.conns=net.conns.filter(x=>x!==c)});
-    c.on('error',()=>{});
+function connect(code,onReady){
+  if(typeof mqtt==='undefined'){toast('Couldn’t load the online engine. Check your internet and reload.');return}
+  const c=mqtt.connect(BROKER,{clientId:'ti_'+app.myId+'_'+Math.random().toString(36).slice(2,6),clean:true,
+    reconnectPeriod:2000,connectTimeout:10000,protocolVersion:5,keepalive:30});
+  net.client=c;
+  let first=true;
+  const slow=setTimeout(()=>{if(net.client===c&&!c.connected)toast('Can’t reach the game server yet. Check your internet.')},10000);
+  c.on('connect',()=>{
+    clearTimeout(slow);
+    c.subscribe(['state','needle','up','beat'].map(t=>TOPIC(code)+t),{qos:1});
+    setNet(net.isHost||net.lastBeat?'ok':'ok');
+    if(first){first=false;onReady&&onReady()}
+    else if(net.isHost){publishState();startBeat()}
   });
-  peer.on('disconnected',()=>{setNet('down');setTimeout(()=>{if(net.peer===peer&&!peer.destroyed)try{peer.reconnect()}catch{}},1500)});
-  peer.on('error',e=>{
-    if(net.peer!==peer)return;
-    if(e.type==='unavailable-id'){
-      if(resuming&&net.retry<6){net.retry++;setNet('down');setTimeout(()=>{if(net.peer===peer)hostRoom(code,app.s,true)},3000)}
-      else if(resuming){toast('This room is already open in another tab.');goHome()}
-      else hostRoom(randCode(),state); // code clash: pick another
-    } else if(['network','server-error','socket-error','socket-closed'].includes(e.type)){setNet('down')}
+  c.on('reconnect',()=>{if(net.client===c)setNet('down')});
+  c.on('offline',()=>{if(net.client===c)setNet('down')});
+  c.on('error',()=>{});
+  c.on('message',(topic,buf)=>{
+    if(net.client!==c)return;
+    let m;try{m=JSON.parse(new TextDecoder().decode(buf))}catch{return}
+    if(m&&typeof m==='object')onMsg(topic.slice(TOPIC(code).length),m);
   });
+  clearInterval(net.watchT);
+  net.watchT=setInterval(()=>{
+    if(net.client!==c||net.isHost||!app.s||!c.connected)return;
+    const quiet=Date.now()-net.lastBeat>15000;
+    if(quiet&&net.status==='ok')setNet('nohost');
+    else if(!quiet&&net.status==='nohost')setNet('ok');
+  },3000);
 }
-function onHostMsg(c,m){
-  if(!m||typeof m!=='object')return;
-  if(m.t==='patch'&&m.patch&&typeof m.patch==='object'&&!Array.isArray(m.patch)){
-    applyState(deepMerge(app.s,m.patch));broadcast();
-  } else if(m.t==='needle'&&typeof m.v==='number'&&isFinite(m.v)){
+
+function onMsg(sub,m){
+  if(sub==='state'){
+    if(!m.s||typeof m.s!=='object')return;
+    if(m.host===app.myId){
+      // our own retained state: after a refresh this tab resumes hosting
+      if(!net.isHost&&!app.s)becomeHost(m.s);
+      return;
+    }
+    if(net.isHost){
+      // two hosts at once (e.g. both pressed Take over): the lower id keeps hosting
+      if(String(m.host)<String(app.myId)){net.isHost=false;clearInterval(net.beatT);toast('Someone else is hosting now.')}
+      else return;
+    }
+    const first=!app.s;
+    net.hostId=m.host;net.lastBeat=Math.max(net.lastBeat,Date.now()-1);
+    clearTimeout(net.joinT);
+    applyState(m.s);
+    if(net.status!=='ok'&&net.client?.connected)setNet('ok');
+    if(first&&!app.s.players?.[app.myId]&&myName&&app.s.status==='lobby')joinSeat(myName);
+  } else if(sub==='needle'){
+    if(m.from===app.myId||!app.s||typeof m.v!=='number'||!isFinite(m.v))return;
     const v=Math.min(180,Math.max(0,m.v));app.s.needle=v;if(!app.dragging)setNeedle(v);
-    net.conns.forEach(x=>{if(x!==c&&x.open)try{x.send({t:'needle',v})}catch{}});
+  } else if(sub==='up'){
+    if(!net.isHost||m.t!=='patch'||!m.patch||typeof m.patch!=='object'||Array.isArray(m.patch))return;
+    applyState(deepMerge(app.s,m.patch));publishState();
+  } else if(sub==='beat'){
+    if(net.isHost&&m.host!==app.myId&&String(m.host)<String(app.myId)){net.isHost=false;clearInterval(net.beatT)}
+    if(!net.isHost&&m.host!==app.myId){net.hostId=m.host;net.lastBeat=Date.now()}
   }
 }
 
+function becomeHost(state){
+  net.isHost=true;app.s=state;net.lastBeat=Date.now();
+  startBeat();publishState();keepAwake();
+  net.status='ok';render();
+}
+function hostRoom(code,state){
+  cleanupNet();
+  app.mode='online';app.code=code;app.s=state;app.screen='game';app.selOpt=null;app.peek=false;
+  net.isHost=true;setHash(code);render();keepAwake();
+  connect(code,()=>{publishState();startBeat()});
+}
 function joinRoom(code){
-  if(typeof Peer==='undefined'){toast('Couldn’t load the online engine. Check your internet and reload.');return}
-  cleanupPeer();
-  net.isHost=false;app.mode='online';app.code=code;app.s=null;app.screen='game';app.selOpt=null;app.peek=false;
+  cleanupNet();
+  app.mode='online';app.code=code;app.s=null;app.screen='game';app.selOpt=null;app.peek=false;
   setHash(code);render();
-  const peer=new Peer();net.peer=peer;
-  peer.on('open',()=>connectHost(peer));
-  peer.on('disconnected',()=>{setTimeout(()=>{if(net.peer===peer&&!peer.destroyed)try{peer.reconnect()}catch{}},1500)});
-  peer.on('error',e=>{
-    if(net.peer!==peer)return;
-    if(e.type==='peer-unavailable'){
-      if(!app.s){toast('No room '+code+' right now. Check the code, or ask the host to keep their tab open.');goHome()}
-      else{setNet('down');setTimeout(()=>{if(net.peer===peer)connectHost(peer)},3000)}
-    } else if(['network','server-error','socket-error','socket-closed'].includes(e.type)){setNet('down')}
+  connect(code,()=>{
+    net.joinT=setTimeout(()=>{
+      if(app.s)return;
+      const hosted=ls.get('ti_host',null);let mine=false;try{mine=sessionStorage.getItem('ti_hosting')===code}catch{}
+      if(mine&&hosted&&hosted.code===code&&hosted.s)becomeHost(hosted.s);
+      else{toast('No room '+code+'. Check the code with your host.');goHome()}
+    },7000);
   });
 }
-function connectHost(peer){
-  const c=peer.connect(PREFIX+app.code,{reliable:true});net.hostConn=c;
-  const slow=setTimeout(()=>{if(!app.s&&net.hostConn===c)toast('Still connecting to the host…')},8000);
-  c.on('open',()=>setNet('ok'));
-  c.on('data',m=>{
-    if(!m||typeof m!=='object')return;
-    if(m.t==='full'&&m.s){clearTimeout(slow);setNet('ok');const first=!app.s;applyState(m.s);
-      if(first&&!app.s.players?.[app.myId]&&myName&&app.s.status==='lobby')joinSeat(myName)}
-    else if(m.t==='state'&&m.s&&app.s){applyState({...m.s,deck:app.s.deck})}
-    else if(m.t==='needle'&&typeof m.v==='number'&&app.s){app.s.needle=m.v;if(!app.dragging)setNeedle(m.v)}
-  });
-  c.on('close',()=>{
-    if(net.hostConn!==c)return;
-    setNet('down');toast('Lost the host. Trying to reconnect…');
-    setTimeout(()=>{if(net.hostConn===c&&net.peer&&!net.peer.destroyed)connectHost(net.peer)},2500);
-  });
-  c.on('error',()=>{});
-}
+function takeOver(){if(app.s&&!net.isHost){becomeHost(app.s);toast('You’re the host now. Keep this tab open.')}}
+
 function joinSeat(name){
   const s=app.s;if(!s)return;
   if(!name){toast('Enter your name first');return}
@@ -964,11 +994,12 @@ function joinSeat(name){
 
 function goHome(){
   if(net.isHost)ls.set('ti_host',null);
-  cleanupPeer();
+  cleanupNet();
   app.screen='home';app.mode=null;app.s=null;app.code=null;app.peek=false;app.selOpt=null;
   try{history.replaceState(null,'',location.pathname+location.search)}catch{}
   render();
 }
+
 
 /* ---------------- custom spectrums (saved on this device; they go into rooms you host) ---------------- */
 function saveCustom(list){app.custom=list;ls.set('ti_custom',list);render()}
@@ -1017,6 +1048,7 @@ async function act(a,d={}){
       push({card,clue,phase:'guess',needle:90});
       if(app.mode==='local')toast('Now show the screen to team '+s.turnTeam);
       break;}
+    case 'takeover': takeOver(); break;
     case 'peek': app.peek=true; render(); break;
     case 'skip': push(nextPatch(s)); break;
     case 'nudge': nudge(+d.d); break;
@@ -1056,12 +1088,9 @@ function boot(){
   if(!id){id='u'+Math.random().toString(36).slice(2,10);try{sessionStorage.setItem('ti_id',id)}catch{}}
   app.myId=id;
   const h=(location.hash||'').replace('#','').toUpperCase();
-  const hosted=ls.get('ti_host',null);
   if(/^[A-Z]{4}$/.test(h)){
-    // reopening a room you host (e.g. after a refresh) resumes it; otherwise join as a guest
-    let mine=false;try{mine=sessionStorage.getItem('ti_hosting')===h}catch{}
-    if(mine&&hosted&&hosted.code===h&&hosted.s&&Date.now()-hosted.at<6*3600e3)hostRoom(h,hosted.s,true);
-    else joinRoom(h);
+    // joining also resumes hosting if this tab was the host before a refresh
+    joinRoom(h);
     if(!myName)toast('Type your name in the lobby to join');
     return;
   }

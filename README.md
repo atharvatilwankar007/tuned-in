@@ -14,7 +14,7 @@ A free spectrum-guessing party game that runs in the browser. No app or APK to i
 
 ## Modes
 
-- **Online room:** create a room and share the invite link or the 4-letter code. The host's browser runs the game, so the host keeps the tab open until the game ends. Players connect directly through [PeerJS](https://peerjs.com/).
+- **Online room:** create a room and share the invite link or the 4-letter code. Everyone connects through a free public MQTT relay over a secure WebSocket, so it works on mobile data and most Wi-Fi. The host's browser runs the game; if the host drops out, anyone can tap **Take over**.
 - **One phone:** pass a single device around. This also works with screen sharing on a video call.
 
 There are 387 built-in spectrums. Cards you've seen go to the back of the deck, and you can add your own.
