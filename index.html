@@ -112,7 +112,9 @@ svg.dial.drag{cursor:grab}
 <body>
 <div id="app"></div>
 <div id="toast" hidden></div>
-<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<p class="stamp" style="text-align:center;padding-bottom:16px">Tuned In · version 3</p>
+<script src="mqtt.min.js?v=3"></script>
+<script>if(typeof mqtt==="undefined")document.write('<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"><\/script>')</script>
 <script>
 /* ---------------- Spectrum deck (all written for this game) ---------------- */
 const DECK_TEXT = `Cold|Hot
@@ -589,7 +591,7 @@ function push(patch){
   if(app.mode==='local'){app.s=deepMerge(app.s,patch);ls.set('ti_local_game',app.s);render();return}
   app.s=deepMerge(app.s,patch);render(); // optimistic
   if(net.isHost)publishState();
-  else if(net.client&&net.client.connected)pub('up',{from:app.myId,t:'patch',patch},{qos:1});
+  else if(anyConnected())pub('up',{from:app.myId,t:'patch',id:Math.random().toString(36).slice(2,10),patch},{qos:1});
   else toast('Not connected right now. Reconnecting…');
 }
 // needle: coalesce drag updates to ~16 per second
@@ -677,7 +679,8 @@ function render(){
 
 function header(){
   const pill=app.mode==='online'?`<span id="netpill" class="net${net.status==='ok'?'':' down'}"><i></i>${netLabel()}</span>${net.status==='nohost'&&!net.isHost&&app.s?'<button class="small warm" data-act="takeover">Take over</button>':''}`:'';
-  return `<div class="top"><div class="logo">TUNED<span>·</span>IN</div><div class="row">${pill}${app.screen!=='home'?`<button class="small ghost" data-act="leave">Leave</button>`:''}</div></div>`;
+  const prob=app.mode==='online'?problemView():'';
+  return `<div class="top"><div class="logo">TUNED<span>·</span>IN</div><div class="row">${pill}${app.screen!=='home'?`<button class="small ghost" data-act="leave">Leave</button>`:''}</div></div>${prob}`;
 }
 
 function homeView(){
@@ -849,31 +852,36 @@ function lobbyView(){
 }
 
 /* ---------------- online plumbing ----------------
-   Everyone connects to a public MQTT relay over a secure WebSocket (works on mobile data and most Wi-Fi).
-   The host's browser decides the game: it applies moves and publishes the full state, which the relay
-   keeps (retained) so late joiners and refreshes get it at once. If the host drops, anyone can take over. */
-const BROKER='wss://broker.emqx.io:8084/mqtt';
-const TOPIC=code=>'tunedin/v2/'+code+'/';
-const net={client:null,isHost:false,status:'off',hostId:null,lastBeat:0,beatT:null,watchT:null,joinT:null};
+   Everyone connects to three free public MQTT relays at once over secure WebSockets and sends every
+   message to all of them, so a network that blocks one relay still reaches the others.
+   The host's browser decides the game: it applies moves and publishes the full state, which the relays
+   keep (retained) so late joiners and refreshes get it at once. If the host drops, anyone can take over. */
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const TOPIC=code=>'tunedin/v3/'+code+'/';
+const net={clients:[],isHost:false,status:'off',hostId:null,lastBeat:0,beatT:null,watchT:null,joinT:null,failT:null,problem:null,seen:new Set()};
+const anyConnected=()=>net.clients.some(c=>c.connected);
 function randCode(){const L='ABCDEFGHJKLMNPQRSTUVWXYZ';let c='';for(let i=0;i<4;i++)c+=L[Math.floor(Math.random()*L.length)];return c}
 function setHash(code){try{history.replaceState(null,'','#'+code)}catch{}}
-const netLabel=()=>net.status==='ok'?(net.isHost?'Hosting':'Connected'):net.status==='nohost'?'Host offline':'Reconnecting…';
+const netLabel=()=>{const n=net.clients.filter(c=>c.connected).length;
+  return net.status==='ok'?(net.isHost?'Hosting':'Connected')+(n?` · ${n}/${BROKERS.length}`:''):net.status==='nohost'?'Host offline':'Connecting…'};
 function setNet(st){
-  if(net.status===st)return;
   const was=net.status;net.status=st;
-  if((st==='nohost'||was==='nohost')&&!app.dragging){render();return}
+  if(st==='ok'&&net.problem){net.problem=null;if(!app.dragging){render();return}}
+  if(was!==st&&(st==='nohost'||was==='nohost')&&!app.dragging){render();return}
   const el=$('#netpill');if(el){el.className='net'+(st==='ok'?'':' down');el.lastChild.textContent=netLabel()}
 }
 function pub(sub,obj,opts={}){
-  const c=net.client;if(!c||!app.code)return;
-  try{c.publish(TOPIC(app.code)+sub,JSON.stringify(obj),{qos:opts.qos||0,retain:!!opts.retain,properties:opts.retain?{messageExpiryInterval:6*3600}:undefined})}catch{}
+  if(!app.code)return;
+  const msg=JSON.stringify(obj);
+  for(const c of net.clients){if(!c.connected)continue;
+    try{c.publish(TOPIC(app.code)+sub,msg,{qos:opts.qos||0,retain:!!opts.retain,properties:opts.retain?{messageExpiryInterval:6*3600}:undefined})}catch{}}
 }
 function saveHost(){if(net.isHost&&app.code){ls.set('ti_host',{code:app.code,s:app.s,at:Date.now()});try{sessionStorage.setItem('ti_hosting',app.code)}catch{}}}
-function publishState(){if(!net.isHost)return;pub('state',{host:app.myId,s:app.s},{qos:1,retain:true});saveHost()}
+function publishState(){if(!net.isHost)return;app.s.ver=(app.s.ver||0)+1;pub('state',{host:app.myId,s:app.s},{qos:1,retain:true});saveHost()}
 function cleanupNet(){
-  clearInterval(net.beatT);clearInterval(net.watchT);clearTimeout(net.joinT);
-  if(net.client){const c=net.client;net.client=null;try{c.end(true)}catch{}}
-  net.isHost=false;net.status='off';net.hostId=null;net.lastBeat=0;
+  clearInterval(net.beatT);clearInterval(net.watchT);clearTimeout(net.joinT);clearTimeout(net.failT);
+  const cs=net.clients;net.clients=[];cs.forEach(c=>{try{c.end(true)}catch{}});
+  net.isHost=false;net.status='off';net.hostId=null;net.lastBeat=0;net.problem=null;net.seen=new Set();
 }
 function startBeat(){clearInterval(net.beatT);const beat=()=>pub('beat',{host:app.myId});beat();net.beatT=setInterval(beat,4000)}
 let wakeLock=null;
@@ -883,8 +891,9 @@ document.addEventListener('visibilitychange',()=>{if(document.visibilityState===
 // apply a full state from the network without breaking an in-progress drag
 function applyState(next){
   const prev=app.s;
-  const strip=o=>o?JSON.stringify({...o,needle:0}):'';
+  const strip=o=>o?JSON.stringify({...o,needle:0,ver:0}):'';
   if(prev&&strip(prev)===strip(next)){
+    app.s.ver=Math.max(prev.ver||0,next.ver||0);
     if(!app.dragging){app.s.needle=next.needle;setNeedle(next.needle)}
     return;
   }
@@ -897,30 +906,39 @@ function applyState(next){
 }
 
 function connect(code,onReady){
-  if(typeof mqtt==='undefined'){toast('Couldn’t load the online engine. Check your internet and reload.');return}
-  const c=mqtt.connect(BROKER,{clientId:'ti_'+app.myId+'_'+Math.random().toString(36).slice(2,6),clean:true,
-    reconnectPeriod:2000,connectTimeout:10000,protocolVersion:5,keepalive:30});
-  net.client=c;
-  let first=true;
-  const slow=setTimeout(()=>{if(net.client===c&&!c.connected)toast('Can’t reach the game server yet. Check your internet.')},10000);
-  c.on('connect',()=>{
-    clearTimeout(slow);
-    c.subscribe(['state','needle','up','beat'].map(t=>TOPIC(code)+t),{qos:1});
-    setNet(net.isHost||net.lastBeat?'ok':'ok');
-    if(first){first=false;onReady&&onReady()}
-    else if(net.isHost){publishState();startBeat()}
+  if(typeof mqtt==='undefined'){
+    net.problem='engine';render();
+    toast('Couldn’t load the online engine. Reload the page.');return;
+  }
+  let ready=false;
+  const mine=[];
+  BROKERS.forEach((url,i)=>{
+    let c;
+    try{c=mqtt.connect(url,{clientId:'ti_'+app.myId+'_'+i+Math.random().toString(36).slice(2,6),clean:true,
+      reconnectPeriod:3000,connectTimeout:10000,protocolVersion:5,keepalive:30})}catch{return}
+    mine.push(c);
+    c.on('connect',()=>{
+      if(!net.clients.includes(c))return;
+      c.subscribe(['state','needle','up','beat'].map(t=>TOPIC(code)+t),{qos:1});
+      clearTimeout(net.failT);
+      setNet(net.status==='nohost'?'nohost':'ok');
+      if(!ready){ready=true;onReady&&onReady()}
+      else if(net.isHost){publishState();startBeat()}
+    });
+    c.on('offline',()=>{if(net.clients.includes(c)&&!anyConnected())setNet('down')});
+    c.on('error',()=>{});
+    c.on('message',(topic,buf)=>{
+      if(!net.clients.includes(c))return;
+      let m;try{m=JSON.parse(new TextDecoder().decode(buf))}catch{return}
+      if(m&&typeof m==='object')onMsg(topic.slice(TOPIC(code).length),m);
+    });
   });
-  c.on('reconnect',()=>{if(net.client===c)setNet('down')});
-  c.on('offline',()=>{if(net.client===c)setNet('down')});
-  c.on('error',()=>{});
-  c.on('message',(topic,buf)=>{
-    if(net.client!==c)return;
-    let m;try{m=JSON.parse(new TextDecoder().decode(buf))}catch{return}
-    if(m&&typeof m==='object')onMsg(topic.slice(TOPIC(code).length),m);
-  });
+  net.clients=mine;
+  // nothing reachable after 12 s: show what to do instead of spinning forever
+  net.failT=setTimeout(()=>{if(!anyConnected()){net.problem='servers';net.status='down';render()}},12000);
   clearInterval(net.watchT);
   net.watchT=setInterval(()=>{
-    if(net.client!==c||net.isHost||!app.s||!c.connected)return;
+    if(net.isHost||!app.s||!anyConnected())return;
     const quiet=Date.now()-net.lastBeat>15000;
     if(quiet&&net.status==='ok')setNet('nohost');
     else if(!quiet&&net.status==='nohost')setNet('ok');
@@ -940,17 +958,18 @@ function onMsg(sub,m){
       if(String(m.host)<String(app.myId)){net.isHost=false;clearInterval(net.beatT);toast('Someone else is hosting now.')}
       else return;
     }
+    if(app.s&&(m.s.ver||0)<(app.s.ver||0)&&m.host===net.hostId)return; // older copy from a slower relay
     const first=!app.s;
     net.hostId=m.host;net.lastBeat=Math.max(net.lastBeat,Date.now()-1);
     clearTimeout(net.joinT);
     applyState(m.s);
-    if(net.status!=='ok'&&net.client?.connected)setNet('ok');
     if(first&&!app.s.players?.[app.myId]&&myName&&app.s.status==='lobby')joinSeat(myName);
   } else if(sub==='needle'){
     if(m.from===app.myId||!app.s||typeof m.v!=='number'||!isFinite(m.v))return;
     const v=Math.min(180,Math.max(0,m.v));app.s.needle=v;if(!app.dragging)setNeedle(v);
   } else if(sub==='up'){
     if(!net.isHost||m.t!=='patch'||!m.patch||typeof m.patch!=='object'||Array.isArray(m.patch))return;
+    if(m.id){if(net.seen.has(m.id))return;net.seen.add(m.id);if(net.seen.size>500)net.seen=new Set([...net.seen].slice(-200))}
     applyState(deepMerge(app.s,m.patch));publishState();
   } else if(sub==='beat'){
     if(net.isHost&&m.host!==app.myId&&String(m.host)<String(app.myId)){net.isHost=false;clearInterval(net.beatT)}
@@ -974,15 +993,23 @@ function joinRoom(code){
   app.mode='online';app.code=code;app.s=null;app.screen='game';app.selOpt=null;app.peek=false;
   setHash(code);render();
   connect(code,()=>{
+    // give the other relays a moment to deliver the room before saying it doesn't exist
     net.joinT=setTimeout(()=>{
       if(app.s)return;
       const hosted=ls.get('ti_host',null);let mine=false;try{mine=sessionStorage.getItem('ti_hosting')===code}catch{}
       if(mine&&hosted&&hosted.code===code&&hosted.s)becomeHost(hosted.s);
       else{toast('No room '+code+'. Check the code with your host.');goHome()}
-    },7000);
+    },9000);
   });
 }
 function takeOver(){if(app.s&&!net.isHost){becomeHost(app.s);toast('You’re the host now. Keep this tab open.')}}
+function retryNet(){const code=app.code;if(!code)return;if(net.isHost&&app.s)hostRoom(code,app.s);else joinRoom(code)}
+
+function problemView(){
+  if(!net.problem)return '';
+  if(net.problem==='engine')return `<div class="card"><h3>The game engine didn’t load</h3><p class="muted">Your connection blocked a file the game needs. Reload the page. If it keeps happening, switch between Wi-Fi and mobile data.</p><button class="primary" data-act="reload">Reload</button></div>`;
+  return `<div class="card"><h3>Can’t reach the game servers</h3><p class="muted">This network is blocking all three of them. Office, college and hostel Wi-Fi often does this. Switch to mobile data (or the other way round) and tap Try again.</p><button class="primary" data-act="retry">Try again</button></div>`;
+}
 
 function joinSeat(name){
   const s=app.s;if(!s)return;
@@ -1049,6 +1076,8 @@ async function act(a,d={}){
       if(app.mode==='local')toast('Now show the screen to team '+s.turnTeam);
       break;}
     case 'takeover': takeOver(); break;
+    case 'retry': retryNet(); break;
+    case 'reload': location.reload(); break;
     case 'peek': app.peek=true; render(); break;
     case 'skip': push(nextPatch(s)); break;
     case 'nudge': nudge(+d.d); break;
