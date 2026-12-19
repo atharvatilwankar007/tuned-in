@@ -112,7 +112,7 @@ svg.dial.drag{cursor:grab}
 <body>
 <div id="app"></div>
 <div id="toast" hidden></div>
-<p class="stamp" style="text-align:center;padding-bottom:16px">Tuned In · version 5</p>
+<p class="stamp" style="text-align:center;padding-bottom:16px">Tuned In · version 6</p>
 <script src="mqtt.min.js?v=3"></script>
 <script>if(typeof mqtt==="undefined")document.write('<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"><\/script>')</script>
 <script>
@@ -874,8 +874,11 @@ function lobbyView(){
     </div>
     ${r.player&&(A.length+B.length)>=2?`<div class="teams">
       <button class="small" data-act="allOne" ${B.length===0?'disabled':''}>Everyone on one team</button>
-      <button class="small" data-act="split" ${(A.length+B.length)<3&&B.length>0?'disabled':''}>Split into two teams</button>
-    </div>`:''}
+      <button class="small" data-act="split" ${(A.length+B.length)<4?'disabled':''}>Split into two teams</button>
+    </div>
+    <p class="note">${(A.length===1&&B.length>0)||(B.length===1&&A.length>0)
+      ?`Team ${A.length===1?'A':'B'} has only 1 player, so they’d never give a clue or guess, just call left or right. With fewer than 4 players, put everyone on one team.`
+      :'2–3 players: play as one team. 4 or more: split into two teams and compete.'}</p>`:''}
     <div class="row"><label for="goal" class="grow">Points to win</label>
       <select id="goal" style="width:auto" data-act-change="goal">${[5,10,15,20].map(g=>`<option ${g===s.goal?'selected':''}>${g}</option>`).join('')}</select></div>
     <button class="primary wide" data-act="start" ${can&&r.player?'':'disabled'}>${can?'Start game':'Need at least 2 players on a team'}</button>
@@ -1048,8 +1051,8 @@ function joinSeat(name){
   if(!name){toast('Enter your name first');return}
   myName=name;ls.set('ti_name',name);
   const a=teamOf(s,'A').length,b=teamOf(s,'B').length;
-  // mid-game with everyone on one team: join that team instead of starting an empty one
-  const team=(s.status!=='lobby'&&(a===0||b===0))?(a?'A':'B'):(a<=b?'A':'B');
+  // everyone starts on one team (best for 2-3 players); once teams are split, fill the smaller one
+  const team=(a===0||b===0)?(b?'B':'A'):(a<=b?'A':'B');
   push({players:{[app.myId]:{name,team,joined:Date.now()}}});
 }
 
