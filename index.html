@@ -112,7 +112,7 @@ svg.dial.drag{cursor:grab}
 <body>
 <div id="app"></div>
 <div id="toast" hidden></div>
-<p class="stamp" style="text-align:center;padding-bottom:16px">Tuned In · version 6</p>
+<p class="stamp" style="text-align:center;padding-bottom:16px">Tuned In · version 7</p>
 <script src="mqtt.min.js?v=3"></script>
 <script>if(typeof mqtt==="undefined")document.write('<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"><\/script>')</script>
 <script>
@@ -571,7 +571,7 @@ function finishPatch(s,counter,needle){
 }
 function winner(s){
   const a=s.scores.A,b=s.scores.B;
-  if(Math.max(a,b)<s.goal||a===b)return null;
+  if(!s.goal||Math.max(a,b)<s.goal||a===b)return null; // goal 0 = no limit
   return a>b?'A':'B';
 }
 function nextPatch(s){
@@ -737,15 +737,15 @@ function localSetupView(){
       <button class="small ghost" data-act="lpDel" data-i="${i}" aria-label="Remove player">✕</button></div>`).join('')}
     <button data-act="lpAdd">Add player</button>
     <div class="row"><label for="lgoal" class="grow">Points to win</label>
-      <select id="lgoal" style="width:auto">${[5,10,15,20].map(g=>`<option ${g===app.localGoal?'selected':''}>${g}</option>`).join('')}</select></div>
+      <select id="lgoal" style="width:auto">${[0,5,10,15,20].map(g=>`<option value="${g}" ${g===app.localGoal?'selected':''}>${g||'No limit'}</option>`).join('')}</select></div>
     <button class="primary wide" data-act="localStart">Start</button>
   </div>`;
 }
 
 function scoreBar(){
   const s=app.s,hasB=teamOf(s,'B').length>0,hasA=teamOf(s,'A').length>0;
-  const box=(t,cls)=>`<div class="score ${cls} t${t} bg${t} ${s.turnTeam===t&&s.status==='play'?'active':''}"><span class="eyebrow t${t}">Team ${t}</span><b>${s.scores[t]}</b></div>`;
-  return `<div class="scores">${hasA?box('A',''):'<div></div>'}<div class="goal">to ${s.goal}<br>R${s.round||0}</div>${hasB?box('B','right'):'<div></div>'}</div>`;
+  const box=(t,cls)=>`<div class="score ${cls} t${t} bg${t} ${s.turnTeam===t&&s.status==='play'?'active':''}"><span class="eyebrow t${t}">${hasA&&hasB?'Team '+t:'Score'}</span><b>${s.scores[t]}</b></div>`;
+  return `<div class="scores">${hasA?box('A',''):'<div></div>'}<div class="goal">${s.goal?'to '+s.goal:'no limit'}<br>R${s.round||0}</div>${hasB?box('B','right'):'<div></div>'}</div>`;
 }
 
 function endsView(card){
@@ -880,7 +880,7 @@ function lobbyView(){
       ?`Team ${A.length===1?'A':'B'} has only 1 player, so they’d never give a clue or guess, just call left or right. With fewer than 4 players, put everyone on one team.`
       :'2–3 players: play as one team. 4 or more: split into two teams and compete.'}</p>`:''}
     <div class="row"><label for="goal" class="grow">Points to win</label>
-      <select id="goal" style="width:auto" data-act-change="goal">${[5,10,15,20].map(g=>`<option ${g===s.goal?'selected':''}>${g}</option>`).join('')}</select></div>
+      <select id="goal" style="width:auto" data-act-change="goal">${[0,5,10,15,20].map(g=>`<option value="${g}" ${g===s.goal?'selected':''}>${g||'No limit'}</option>`).join('')}</select></div>
     <button class="primary wide" data-act="start" ${can&&r.player?'':'disabled'}>${can?'Start game':'Need at least 2 players on a team'}</button>
   </div>`;
 }
@@ -1091,7 +1091,7 @@ async function act(a,d={}){
     case 'create':{
       const name=($('#nm')?.value||'').trim(); if(!name)return toast('Enter your name first');
       myName=name;ls.set('ti_name',name);
-      const g=newGame(10);g.players[app.myId]={name,team:'A',joined:Date.now()};
+      const g=newGame(0);g.players[app.myId]={name,team:'A',joined:Date.now()};
       hostRoom(randCode(),g);break;}
     case 'join':{
       const code=($('#joincode')?.value||'').trim().toUpperCase(); if(!/^[A-Z]{4}$/.test(code))return toast('Room codes are 4 letters');
@@ -1100,9 +1100,9 @@ async function act(a,d={}){
     case 'joinSeat': joinSeat(($('#lobbyname')?.value||'').trim()); break;
     case 'claim': claimSeat(d.id); break;
     case 'rename':{const n=($('#lobbyname')?.value||'').trim();if(!n)return;myName=n;ls.set('ti_name',n);push({players:{[app.myId]:{name:n}}});toast('Name saved');break;}
-    case 'allOne':{const p={};for(const id of [...teamOf(s,'A'),...teamOf(s,'B')])p[id]={team:'A'};push({players:p});break;}
+    case 'allOne':{const p={};for(const id of [...teamOf(s,'A'),...teamOf(s,'B')])p[id]={team:'A'};push({players:p,goal:0});break;}
     case 'split':{const ids=[...teamOf(s,'A'),...teamOf(s,'B')].sort((a,b)=>(s.players[a].joined||0)-(s.players[b].joined||0));
-      const p={};ids.forEach((id,i)=>p[id]={team:i%2?'B':'A'});push({players:p});break;}
+      const p={};ids.forEach((id,i)=>p[id]={team:i%2?'B':'A'});push({players:p,goal:s.goal||10});break;}
     case 'switch':{const t=s.players[app.myId].team;push({players:{[app.myId]:{team:other(t),joined:Date.now()}}});break;}
     case 'copy':{const link=location.origin+location.pathname+'#'+app.code;
       try{if(navigator.share&&matchMedia('(pointer:coarse)').matches){await navigator.share({title:'Tuned In',text:'Join my Tuned In room '+app.code,url:link});break}}catch(e){if(e&&e.name==='AbortError')break}
