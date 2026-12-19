@@ -112,7 +112,7 @@ svg.dial.drag{cursor:grab}
 <body>
 <div id="app"></div>
 <div id="toast" hidden></div>
-<p class="stamp" style="text-align:center;padding-bottom:16px">Tuned In · version 3</p>
+<p class="stamp" style="text-align:center;padding-bottom:16px">Tuned In · version 4</p>
 <script src="mqtt.min.js?v=3"></script>
 <script>if(typeof mqtt==="undefined")document.write('<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"><\/script>')</script>
 <script>
@@ -845,6 +845,10 @@ function lobbyView(){
       <div class="team bgA"><h3 class="tA">Team A</h3><div class="plist">${list(A)}</div>${r.player&&r.team!=='A'?`<button class="small" data-act="switch">Move to A</button>`:''}</div>
       <div class="team bgB"><h3 class="tB">Team B</h3><div class="plist">${list(B)}</div>${r.player&&r.team!=='B'?`<button class="small" data-act="switch">Move to B</button>`:''}</div>
     </div>
+    ${r.player&&(A.length+B.length)>=2?`<div class="teams">
+      <button class="small" data-act="allOne" ${B.length===0?'disabled':''}>Everyone on one team</button>
+      <button class="small" data-act="split" ${(A.length+B.length)<3&&B.length>0?'disabled':''}>Split into two teams</button>
+    </div>`:''}
     <div class="row"><label for="goal" class="grow">Points to win</label>
       <select id="goal" style="width:auto" data-act-change="goal">${[5,10,15,20].map(g=>`<option ${g===s.goal?'selected':''}>${g}</option>`).join('')}</select></div>
     <button class="primary wide" data-act="start" ${can&&r.player?'':'disabled'}>${can?'Start game':'Need at least 2 players on a team'}</button>
@@ -1062,6 +1066,9 @@ async function act(a,d={}){
       joinRoom(code);break;}
     case 'joinSeat': joinSeat(($('#lobbyname')?.value||'').trim()); break;
     case 'rename':{const n=($('#lobbyname')?.value||'').trim();if(!n)return;myName=n;ls.set('ti_name',n);push({players:{[app.myId]:{name:n}}});toast('Name saved');break;}
+    case 'allOne':{const p={};for(const id of [...teamOf(s,'A'),...teamOf(s,'B')])p[id]={team:'A'};push({players:p});break;}
+    case 'split':{const ids=[...teamOf(s,'A'),...teamOf(s,'B')].sort((a,b)=>(s.players[a].joined||0)-(s.players[b].joined||0));
+      const p={};ids.forEach((id,i)=>p[id]={team:i%2?'B':'A'});push({players:p});break;}
     case 'switch':{const t=s.players[app.myId].team;push({players:{[app.myId]:{team:other(t),joined:Date.now()}}});break;}
     case 'copy':{const link=location.origin+location.pathname+'#'+app.code;
       try{if(navigator.share&&matchMedia('(pointer:coarse)').matches){await navigator.share({title:'Tuned In',text:'Join my Tuned In room '+app.code,url:link});break}}catch(e){if(e&&e.name==='AbortError')break}
